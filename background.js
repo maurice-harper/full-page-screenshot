@@ -6,6 +6,15 @@
 const PROTOCOL_VERSION = "1.3";
 const MAX_CAPTURE_DIMENSION = 16384; // Chrome canvas hard limit
 
+// Force a wide desktop layout viewport before capturing so responsive UIs render
+// their full layout (e.g. Akamai Cloud Manager hides table columns when its
+// content area is narrow) instead of the debugger-shrunk live window. The empty
+// right margin this leaves on narrower pages is cropped back off afterwards.
+// ponytail: fixed width — bump it if a page still hides content; per-page
+// auto-sizing isn't worth it until one needs more than this.
+const CAPTURE_VIEWPORT_WIDTH = 2560;
+const CAPTURE_VIEWPORT_HEIGHT = 1440;
+
 let capturing = false;
 
 // Promisified chrome.debugger helpers ----------------------------------------
@@ -49,36 +58,45 @@ function measure(metrics) {
 }
 
 async function evalIn(target, contextId, expression) {
-  const params = { expression, returnByValue: true };
+  const params = { expression, returnByValue: true, awaitPromise: true };
   if (contextId != null) params.contextId = contextId;
   const { result, exceptionDetails } = await send(target, "Runtime.evaluate", params);
   if (exceptionDetails) throw new Error(exceptionDetails.text || "page eval failed");
   return result.value;
 }
 
-// Force a frame's real scroll container to flow into the document so its
+// Force a frame's real INNER scroll container to flow into the document so its
 // off-screen content is laid out, and return the resulting content size. Apps
 // like Grafana keep html/body at viewport height and scroll inside a div, so
 // getLayoutMetrics/captureBeyondViewport would otherwise clip everything below
 // the fold. Run per-frame so nested iframes (e.g. sandboxed Claude artifacts)
 // expand too. Reverted by RESTORE_ALL.
-// ponytail: expands only the single tallest scroller per frame (+ its ancestors);
-// won't help virtualized lists that don't render off-screen rows.
+//
+// Pages that scroll the window/document natively (body/documentElement is the
+// scroller) are left ALONE — captureBeyondViewport already handles those, and
+// forcing height:auto/overflow:visible on html/body collapses some apps' layout
+// down to one viewport (seen on Akamai Cloud Manager). So body/documentElement
+// are never treated as the scroller, and when there's no inner scroller this is
+// a no-op that touches nothing.
+// ponytail: expands only the single tallest inner scroller per frame (+ its
+// ancestors); won't help virtualized lists that don't render off-screen rows.
 const EXPAND_SCROLLERS = `(() => {
-  const mark = new Set([document.documentElement, document.body]);
+  const de = document.documentElement, body = document.body;
   let best = null, bestH = 0;
   for (const el of document.querySelectorAll('*')) {
+    if (el === de || el === body) continue; // native window scroll — don't touch
     const oy = getComputedStyle(el).overflowY;
-    if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1 && el.scrollHeight > bestH) {
+    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1 && el.scrollHeight > bestH) {
       bestH = el.scrollHeight; best = el;
     }
   }
-  if (best) for (let e = best; e && e !== document.documentElement; e = e.parentElement) mark.add(e);
+  if (!best) return { width: Math.ceil(de.scrollWidth), height: Math.ceil(de.scrollHeight) };
+  const mark = new Set([de, body, best]);
+  for (let e = best; e && e !== de; e = e.parentElement) mark.add(e);
   for (const el of mark) if (el) el.setAttribute('data-fps-expand', '');
   let s = document.getElementById('__fps_expand');
-  if (!s) { s = document.createElement('style'); s.id = '__fps_expand'; (document.head || document.documentElement).appendChild(s); }
+  if (!s) { s = document.createElement('style'); s.id = '__fps_expand'; (document.head || de).appendChild(s); }
   s.textContent = '[data-fps-expand]{overflow:visible !important;height:auto !important;max-height:none !important;}';
-  const de = document.documentElement;
   return { width: Math.ceil(de.scrollWidth), height: Math.ceil(de.scrollHeight) };
 })()`;
 
@@ -264,6 +282,45 @@ async function trimBlankBottom(dataUrl, width, height) {
   };
 }
 
+// Crop the blank right margin the forced wide viewport leaves on pages narrower
+// than CAPTURE_VIEWPORT_WIDTH. Scans right-to-left against the top-right corner
+// pixel (which sits in that margin), mirroring trimBlankBottom's approach.
+async function trimBlankRight(dataUrl, width, height) {
+  const bmp = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  const canvas = new OffscreenCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(bmp, 0, 0);
+  const px = ctx.getImageData(0, 0, width, height).data;
+  const at = (x, y) => (y * width + x) * 4;
+  const tr = at(width - 1, 0); // top-right pixel sits in the margin we're trimming
+  const bg = [px[tr], px[tr + 1], px[tr + 2]];
+  const tol = 6;
+  const minPixels = Math.max(6, Math.floor(height * 0.004));
+  let right = width;
+  for (let x = width - 1; x >= 0; x--) {
+    let diff = 0;
+    for (let y = 0; y < height; y++) {
+      const i = at(x, y);
+      if (
+        Math.abs(px[i] - bg[0]) > tol ||
+        Math.abs(px[i + 1] - bg[1]) > tol ||
+        Math.abs(px[i + 2] - bg[2]) > tol
+      ) {
+        if (++diff > minPixels) { right = Math.min(width, x + 24); break; }
+      }
+    }
+    if (right < width) break;
+  }
+  if (right >= width) return { dataUrl, width, height };
+  const out = new OffscreenCanvas(right, height);
+  out.getContext("2d").drawImage(canvas, 0, 0);
+  return {
+    dataUrl: await blobToDataUrl(await out.convertToBlob({ type: "image/png" })),
+    width: right,
+    height,
+  };
+}
+
 async function captureFullPage(tab) {
   const target = { tabId: tab.id };
 
@@ -280,12 +337,27 @@ async function captureFullPage(tab) {
   };
   chrome.debugger.onEvent.addListener(onEvent);
 
+  let emulated = false;
   await attach(target);
   try {
     await send(target, "Page.enable");
     await send(target, "DOM.enable");
     await send(target, "Runtime.enable"); // replays existing contexts to onEvent
     await sleep(50); // let context events land
+
+    // Widen the layout viewport so responsive UIs render their full desktop
+    // layout (never narrower than the real window). Cleared in the finally.
+    try {
+      const live = await evalIn(target, null, "({ w: window.innerWidth, h: window.innerHeight })");
+      await send(target, "Emulation.setDeviceMetricsOverride", {
+        width: Math.max(CAPTURE_VIEWPORT_WIDTH, live.w || 0),
+        height: Math.max(CAPTURE_VIEWPORT_HEIGHT, live.h || 0),
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      emulated = true;
+      await sleep(500); // let the responsive relayout / reflow settle
+    } catch (_) {}
 
     const { frameTree } = await send(target, "Page.getFrameTree");
     await expandFrameTree(target, frameCtx, frameTree, true);
@@ -303,16 +375,28 @@ async function captureFullPage(tab) {
     await sleep(enlarged ? 700 : 400);
 
     const size = measure(await send(target, "Page.getLayoutMetrics"));
-    const width = Math.min(size.width, MAX_CAPTURE_DIMENSION);
-    const height = Math.min(size.height, MAX_CAPTURE_DIMENSION);
+    const topCtx = frameCtx.get(frameTree.frame.id);
+
+    // getLayoutMetrics can under-report the scrollable height on pages that
+    // scroll the window via <body> (seen on Akamai Cloud Manager: metrics said
+    // one viewport, documentElement.scrollHeight was the real content). Use the
+    // document's own scroll size as a floor.
+    let docSize = { width: 0, height: 0 };
+    if (topCtx != null) {
+      try {
+        docSize = await evalIn(target, topCtx,
+          "({ width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight })");
+      } catch (_) {}
+    }
+    const width = Math.min(Math.max(size.width, docSize.width), MAX_CAPTURE_DIMENSION);
+    const height = Math.min(Math.max(size.height, docSize.height), MAX_CAPTURE_DIMENSION);
 
     let shot;
     if (enlarged) {
       // A cross-origin iframe won't paint beyond its live viewport, so page
       // through the (now top-scrollable) document and stitch the tiles.
-      const topCtx = frameCtx.get(frameTree.frame.id);
       const viewportH = await evalIn(target, topCtx, "window.innerHeight");
-      shot = await captureByScrolling(target, topCtx, width, viewportH, size.height);
+      shot = await captureByScrolling(target, topCtx, width, viewportH, height);
     } else {
       const { data } = await send(target, "Page.captureScreenshot", {
         format: "png",
@@ -324,12 +408,20 @@ async function captureFullPage(tab) {
       shot = await trimBlankBottom("data:image/png;base64," + data, width, height);
     }
 
+    // Drop the blank right margin left by the forced-wide viewport.
+    shot = await trimBlankRight(shot.dataUrl, shot.width, shot.height);
+
     shot.clipped = shot.height >= MAX_CAPTURE_DIMENSION;
     return shot;
   } finally {
     for (const ctx of frameCtx.values()) {
       try {
         await evalIn(target, ctx, RESTORE_ALL);
+      } catch (_) {}
+    }
+    if (emulated) {
+      try {
+        await send(target, "Emulation.clearDeviceMetricsOverride");
       } catch (_) {}
     }
     await detach(target);
