@@ -93,10 +93,15 @@ const EXPAND_SCROLLERS = `(() => {
   if (!best) return { width: Math.ceil(de.scrollWidth), height: Math.ceil(de.scrollHeight) };
   const mark = new Set([de, body, best]);
   for (let e = best; e && e !== de; e = e.parentElement) mark.add(e);
-  for (const el of mark) if (el) el.setAttribute('data-fps-expand', '');
+  for (const el of mark) if (el) {
+    el.setAttribute('data-fps-expand', '');
+    // A position:fixed ancestor (Zendesk pins <html>) never adds to the scroll
+    // height, so the grown content stays invisible to measurement — unpin it.
+    if (getComputedStyle(el).position === 'fixed') el.setAttribute('data-fps-unfix', '');
+  }
   let s = document.getElementById('__fps_expand');
   if (!s) { s = document.createElement('style'); s.id = '__fps_expand'; (document.head || de).appendChild(s); }
-  s.textContent = '[data-fps-expand]{overflow:visible !important;height:auto !important;max-height:none !important;}';
+  s.textContent = '[data-fps-expand]{overflow:visible !important;height:auto !important;max-height:none !important;}[data-fps-unfix]{position:static !important;}';
   return { width: Math.ceil(de.scrollWidth), height: Math.ceil(de.scrollHeight) };
 })()`;
 
@@ -105,6 +110,7 @@ const EXPAND_SCROLLERS = `(() => {
 const RESTORE_ALL = `(() => {
   const s = document.getElementById('__fps_expand'); if (s) s.remove();
   for (const el of document.querySelectorAll('[data-fps-expand]')) el.removeAttribute('data-fps-expand');
+  for (const el of document.querySelectorAll('[data-fps-unfix]')) el.removeAttribute('data-fps-unfix');
   for (const el of document.querySelectorAll('[data-fps-orig-style]')) {
     const o = el.getAttribute('data-fps-orig-style');
     if (o === '') el.removeAttribute('style'); else el.setAttribute('style', o);
