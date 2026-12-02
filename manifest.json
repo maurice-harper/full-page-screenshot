@@ -3,7 +3,7 @@
   "name": "Full Page Screenshot",
   "version": "1.0.0",
   "description": "Capture the entire scrollable page in one shot. Export as PNG, JPEG, PDF, or copy to clipboard. No accounts, no tracking.",
-  "permissions": ["debugger", "activeTab", "storage", "unlimitedStorage"],
+  "permissions": ["debugger", "activeTab", "scripting", "storage", "unlimitedStorage"],
   "background": {
     "service_worker": "background.js"
   },
