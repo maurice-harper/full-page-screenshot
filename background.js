@@ -83,9 +83,16 @@ async function evalIn(target, contextId, expression) {
 const EXPAND_SCROLLERS = `(() => {
   const de = document.documentElement, body = document.body;
   let best = null, bestH = 0;
+  const vh = window.innerHeight, docked = [];
   for (const el of document.querySelectorAll('*')) {
     if (el === de || el === body) continue; // native window scroll — don't touch
-    const oy = getComputedStyle(el).overflowY;
+    const cs = getComputedStyle(el), oy = cs.overflowY;
+    // Bottom-pinned fixed bars (Zendesk's reply footer) would otherwise paint
+    // at the live viewport's bottom, mid-image. Collected here, docked below.
+    if (cs.position === 'fixed') {
+      const r = el.getBoundingClientRect();
+      if (r.height && r.top > vh / 2 && r.bottom >= vh - 1) docked.push(el);
+    }
     if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1 && el.scrollHeight > bestH) {
       bestH = el.scrollHeight; best = el;
     }
@@ -97,19 +104,28 @@ const EXPAND_SCROLLERS = `(() => {
     el.setAttribute('data-fps-expand', '');
     // Fixed/absolute ancestors don't contribute to their parent's height
     // (Zendesk pins <html>/<body> and nests the ticket pane in absolutes), so
-    // the grown content never reaches the scroll height — put them in flow. Relative, not static, so they stay the
-    // containing block for their own absolute children (else headers overlap).
+    // the grown content never reaches the scroll height — put them in flow. Relative, not static,
+    // so they stay the containing block for their own absolute children; top/left
+    // are kept (same spot among absolute siblings), only bottom is cleared.
     const pos = getComputedStyle(el).position;
-    if (pos === 'fixed' || pos === 'absolute') el.setAttribute('data-fps-unfix', '');
+    if (pos === 'fixed' || pos === 'absolute') {
+      el.setAttribute('data-fps-unfix', '');
+      // Keep its current width: an absolute pane sized by left+right insets
+      // would otherwise go full-width once relative and overhang on the right.
+      if (!el.hasAttribute('data-fps-orig-style')) el.setAttribute('data-fps-orig-style', el.getAttribute('style') || '');
+      el.style.setProperty('width', el.getBoundingClientRect().width + 'px', 'important');
+    }
     // A flex:1 1 0 item in a column flexbox adds nothing to its parent's auto
     // height (Zendesk ticket pane), so size it from its content instead. Column
     // only — on a row flexbox flex-basis is width, which we must not touch.
     const pd = el.parentElement && getComputedStyle(el.parentElement);
     if (pd && pd.display.includes('flex') && pd.flexDirection.startsWith('column')) el.setAttribute('data-fps-colflex', '');
   }
+  // Dock those bars at the bottom of their (now grown) containing block.
+  for (const el of docked) if (!mark.has(el)) el.setAttribute('data-fps-dock', '');
   let s = document.getElementById('__fps_expand');
   if (!s) { s = document.createElement('style'); s.id = '__fps_expand'; (document.head || de).appendChild(s); }
-  s.textContent = '[data-fps-expand]{overflow:visible !important;height:auto !important;max-height:none !important;contain:none !important;content-visibility:visible !important;}[data-fps-unfix]{position:relative !important;inset:auto !important;}[data-fps-colflex]{flex-basis:auto !important;}';
+  s.textContent = '[data-fps-expand]{overflow:visible !important;height:auto !important;max-height:none !important;contain:none !important;content-visibility:visible !important;}[data-fps-unfix]{position:relative !important;bottom:auto !important;}[data-fps-colflex]{flex-basis:auto !important;}[data-fps-dock]{position:absolute !important;top:auto !important;bottom:0 !important;}';
   return { width: Math.ceil(de.scrollWidth), height: Math.ceil(de.scrollHeight) };
 })()`;
 
@@ -118,7 +134,7 @@ const EXPAND_SCROLLERS = `(() => {
 const RESTORE_ALL = `(() => {
   const s = document.getElementById('__fps_expand'); if (s) s.remove();
   for (const el of document.querySelectorAll('[data-fps-expand]')) el.removeAttribute('data-fps-expand');
-  for (const a of ['data-fps-unfix', 'data-fps-colflex']) for (const el of document.querySelectorAll('[' + a + ']')) el.removeAttribute(a);
+  for (const a of ['data-fps-unfix', 'data-fps-colflex', 'data-fps-dock']) for (const el of document.querySelectorAll('[' + a + ']')) el.removeAttribute(a);
   for (const el of document.querySelectorAll('[data-fps-orig-style]')) {
     const o = el.getAttribute('data-fps-orig-style');
     if (o === '') el.removeAttribute('style'); else el.setAttribute('style', o);
